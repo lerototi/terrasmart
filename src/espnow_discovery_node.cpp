@@ -2,6 +2,7 @@
 #include <string.h>
 #include "terrasmart_discovery_packet.h"
 #include "terrasmart_discovery_association.h"
+#include "terrasmart_discovery_quality.h"
 #if defined(TERRASMART_DISCOVERY_DATA_PILOT)
 #include "terrasmart_pilot_reading.h"
 #endif
@@ -57,6 +58,9 @@ struct Candidate {
   uint32_t latency;
   uint8_t successes;
   uint8_t failures;
+  uint16_t qualityScore;
+  uint8_t qualitySamples;
+  uint8_t betterSamples;
 };
 
 Event queue[QUEUE_SIZE];
@@ -271,9 +275,26 @@ void processEvents() {
       Candidate &c = candidates[index];
       c.latency = millis() - pendingAt;
       ++c.replies;
+      c.qualityScore = quality::onReply(c.qualityScore, c.qualitySamples,
+                                        c.latency, TIMEOUT_MS);
       c.failures = 0;
       if (c.successes < CONFIRMATIONS) ++c.successes;
       pending = -1;
+      if (selected >= 0 && selected != index &&
+          c.successes >= CONFIRMATIONS &&
+          quality::materiallyBetter(c.qualityScore, candidates[selected].qualityScore)) {
+        if (c.betterSamples < quality::SWITCH_CONFIRMATIONS) ++c.betterSamples;
+        if (c.betterSamples >= quality::SWITCH_CONFIRMATIONS) {
+          Serial.print("Quality switch: "); printMac(c.mac);
+          Serial.print(" score="); Serial.print(c.qualityScore);
+          Serial.print(" selected_score=");
+          Serial.println(candidates[selected].qualityScore);
+          setSelected(index);
+          c.betterSamples = 0;
+        }
+      } else if (selected != index) {
+        c.betterSamples = 0;
+      }
     } else ++unmatched;
   }
 }
@@ -282,6 +303,8 @@ void serviceCandidates(uint32_t now) {
   if (pending >= 0 && now - pendingAt >= TIMEOUT_MS) {
     Candidate &c = candidates[pending];
     ++c.timeouts;
+    c.qualityScore = quality::onTimeout(c.qualityScore, c.qualitySamples);
+    c.betterSamples = 0;
     c.successes = 0;
     if (c.failures < FAIL_LIMIT) ++c.failures;
     if (c.failures >= FAIL_LIMIT) {
@@ -318,7 +341,9 @@ void serviceCandidates(uint32_t now) {
         best = i;
         break;
       }
-      if (best < 0 || memcmp(candidates[i].mac, candidates[best].mac, 6) < 0)
+      if (best < 0 || candidates[i].qualityScore > candidates[best].qualityScore ||
+          (candidates[i].qualityScore == candidates[best].qualityScore &&
+           memcmp(candidates[i].mac, candidates[best].mac, 6) < 0))
         best = i;
     }
     if (best >= 0) setSelected(best);
@@ -389,7 +414,9 @@ void report() {
     Serial.print(" timeouts="); Serial.print(c.timeouts);
     Serial.print(" confirmations="); Serial.print(c.successes);
     Serial.print(" failures="); Serial.print(c.failures);
-    Serial.print(" latency_ms="); Serial.println(c.latency);
+    Serial.print(" latency_ms="); Serial.print(c.latency);
+    Serial.print(" quality="); Serial.print(c.qualityScore);
+    Serial.print(" quality_samples="); Serial.println(c.qualitySamples);
   }
 }
 } // namespace
