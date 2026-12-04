@@ -675,8 +675,8 @@ Ligação entre dois ESP32 do piloto (ambos com GND comum):
 | GND | GND |
 
 ```bash
-pio run -e esp32dev_data_uart_bench
-pio run -e esp32dev_uart_mqtt_pilot_local
+pio run -c platformio-tests.ini -e esp32dev_data_uart_bench
+pio run -c platformio-tests.ini -e esp32dev_uart_mqtt_pilot_local
 pio test -c platformio-native.ini -e native -f test_uart_v1
 ```
 
@@ -878,17 +878,17 @@ somente nesses trechos ainda podem deixar o nó associado ao mesmo rádio.
 O front-end existente continua usando a MAC configurada do rádio do **seu** par.
 
 **Roteiro de bancada:** para o primeiro teste, use
-`esp32dev_data_uart_fast_bench` no rádio e `esp32dev_uart_mqtt_fast_bench` no
+`esp32dev_data_v1_radio_gateway` no rádio e `esp32dev_data_v1_mqtt_gateway` no
 front-end ESP32 do par a 115200 baud. Para o ESP8266 como front-end, use
-`esp32dev_data_uart_bench` e `d1_mini_uart_mqtt_bench` (este em `platformio-tests.ini`),
+`esp32dev_data_uart_bench` e `d1_mini_uart_mqtt_bench` (ambos em `platformio-tests.ini`),
 ambos a 9600. A MAC de rádio do par deve corresponder aos dois builds; os nós
 dinâmicos não recebem essa configuração. Compile e grave por USB um ambiente
 de nó de cada vez (monitor D1 a 74880, ESP32 a 115200). Exemplo:
 
 ```bash
-pio run -e esp32dev_data_uart_fast_bench
-pio run -e d1_mini_data_v1_dynamic_node -t upload --upload-port /dev/ttyUSBX
-pio device monitor -e d1_mini_data_v1_dynamic_node -p /dev/ttyUSBX
+pio run -e esp32dev_data_v1_radio_gateway
+pio run -c platformio-tests.ini -e d1_mini_data_v1_dynamic_node -t upload --upload-port /dev/ttyUSBX
+pio device monitor -b 74880 -p /dev/ttyUSBX
 ```
 
 Substitua `/dev/ttyUSBX` pela porta que aparece ao conectar somente o D1 (`pio

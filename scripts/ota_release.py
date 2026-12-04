@@ -31,17 +31,21 @@ TARGETS = {
     "esp32dev_data_uart_pilot": (1, "esp32dev_data_uart_pilot.bin"),
     "esp32dev_data_uart_fast_bench": (1, "esp32dev_data_uart_fast_bench.bin"),
     "esp32dev_uart_mqtt_fast_bench": (0, "esp32dev_uart_mqtt_fast_bench.bin"),
+    "esp32dev_data_v1_radio_gateway": (1, "esp32dev_data_v1_radio_gateway.bin"),
+    "esp32dev_data_v1_mqtt_gateway": (0, "esp32dev_data_v1_mqtt_gateway.bin"),
 }
 PILOT_ENVS = {
-    "esp32dev_uart_mqtt_pilot_local": "platformio.ini",
+    "esp32dev_uart_mqtt_pilot_local": "platformio-tests.ini",
     "esp32dev_uart_mqtt_pilot": "platformio-tests.ini",
     "d1_mini_uart_mqtt_pilot": "platformio-tests.ini",
     "d1_mini_uart_mqtt_pilot_local": "platformio-tests.ini",
     "d1_mini_uart_mqtt_bench": "platformio-tests.ini",
-    "esp32dev_data_uart_bench": "platformio.ini",
+    "esp32dev_data_uart_bench": "platformio-tests.ini",
     "esp32dev_data_uart_pilot": "platformio-tests.ini",
-    "esp32dev_data_uart_fast_bench": "platformio.ini",
-    "esp32dev_uart_mqtt_fast_bench": "platformio.ini",
+    "esp32dev_data_uart_fast_bench": "platformio-tests.ini",
+    "esp32dev_uart_mqtt_fast_bench": "platformio-tests.ini",
+    "esp32dev_data_v1_radio_gateway": "platformio.ini",
+    "esp32dev_data_v1_mqtt_gateway": "platformio.ini",
 }
 PILOT_OTA_TOPIC = "terrasmart/pilot/ota"
 FORWARDED_IMAGE_LIMITS = {

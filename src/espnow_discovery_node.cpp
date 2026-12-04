@@ -77,6 +77,7 @@ void unlockQueue() {}
 #endif
 Candidate candidates[MAX_CANDIDATES] = {};
 int8_t selected = -1, pending = -1;
+uint32_t selectedAt = 0;
 uint8_t nextCandidate = 0;
 uint8_t preferredProbeAttempts = 0;
 uint32_t sequence = 0, pendingSequence = 0, pendingAt = 0;
@@ -218,6 +219,8 @@ void serviceReading(uint32_t now) {
 void setSelected(int8_t index) {
   if (selected == index) return;
   selected = index;
+  selectedAt = millis();
+  for (auto &candidate : candidates) candidate.betterSamples = 0;
   Serial.print("Selection: ");
   if (index < 0) Serial.println("none");
   else {
@@ -227,6 +230,25 @@ void setSelected(int8_t index) {
       Serial.println("Association persistence failed");
     else
       Serial.println("Confirmed association saved");
+  }
+}
+
+void considerQualitySwitch(int8_t replied, uint32_t now) {
+  if (selected < 0) return;
+  const Candidate &active = candidates[selected];
+  for (uint8_t i = 0; i < MAX_CANDIDATES; ++i) {
+    Candidate &c = candidates[i];
+    if (i == selected || !c.used) continue;
+    const bool eligible = c.successes >= CONFIRMATIONS && now - c.lastBeacon < EXPIRY_MS &&
+        now - active.lastBeacon < EXPIRY_MS &&
+        quality::eligible(now, selectedAt, c.qualityScore, c.qualitySamples,
+                          active.qualityScore, active.qualitySamples);
+    if (!quality::observeAdvantage(c.betterSamples, eligible, i == replied)) continue;
+    Serial.print("Quality switch: "); printMac(c.mac);
+    Serial.print(" score="); Serial.print(c.qualityScore);
+    Serial.print(" selected_score="); Serial.println(active.qualityScore);
+    setSelected(i);
+    break;
   }
 }
 
@@ -275,26 +297,25 @@ void processEvents() {
       Candidate &c = candidates[index];
       c.latency = millis() - pendingAt;
       ++c.replies;
+      uint32_t scoredLatency = c.latency;
+#if defined(TERRASMART_QUALITY_BENCH_SIM)
+      // Score-only impairment: preserve the real packets and failover timers.
+      static uint8_t impairedMac[6] = {};
+      const uint32_t uptime = millis();
+      if (uptime >= 45000 && uptime < 75000) {
+        if (!association::validMac(impairedMac) && selected >= 0) {
+          memcpy(impairedMac, candidates[selected].mac, sizeof(impairedMac));
+          Serial.print("Quality simulation target: "); printMac(impairedMac); Serial.println();
+        }
+        if (!memcmp(c.mac, impairedMac, sizeof(impairedMac))) scoredLatency += 300;
+      }
+#endif
       c.qualityScore = quality::onReply(c.qualityScore, c.qualitySamples,
-                                        c.latency, TIMEOUT_MS);
+                                        scoredLatency, TIMEOUT_MS);
       c.failures = 0;
       if (c.successes < CONFIRMATIONS) ++c.successes;
       pending = -1;
-      if (selected >= 0 && selected != index &&
-          c.successes >= CONFIRMATIONS &&
-          quality::materiallyBetter(c.qualityScore, candidates[selected].qualityScore)) {
-        if (c.betterSamples < quality::SWITCH_CONFIRMATIONS) ++c.betterSamples;
-        if (c.betterSamples >= quality::SWITCH_CONFIRMATIONS) {
-          Serial.print("Quality switch: "); printMac(c.mac);
-          Serial.print(" score="); Serial.print(c.qualityScore);
-          Serial.print(" selected_score=");
-          Serial.println(candidates[selected].qualityScore);
-          setSelected(index);
-          c.betterSamples = 0;
-        }
-      } else if (selected != index) {
-        c.betterSamples = 0;
-      }
+      considerQualitySwitch(index, millis());
     } else ++unmatched;
   }
 }
@@ -316,6 +337,7 @@ void serviceCandidates(uint32_t now) {
       }
     }
     pending = -1;
+    considerQualitySwitch(-1, now);
   }
   for (uint8_t i = 0; i < MAX_CANDIDATES; ++i) {
     Candidate &c = candidates[i];
