@@ -158,8 +158,9 @@ interrupção de telemetria; velocidade não demonstra disponibilidade.
 4. **Failover:** integrar descoberta ao transporte de dados do piloto e validar
    troca de gateway durante reboot, incluindo perdas, duplicatas e estabilidade
    após retorno. O [piloto direto](multi-gateway-architecture.md#piloto-direto--descoberta-integrada-à-telemetria-v1)
-   já integra descoberta e transporte; falta validar a troca com dois pares em
-   bancada. A disponibilidade do front-end MQTT ainda não participa da seleção.
+   já integra descoberta e transporte; a troca A → B e a estabilidade após o
+   retorno de A foram validadas com o nó ESP8266. Falta validar failover durante
+   OTA/reboot. A disponibilidade do front-end MQTT ainda não participa da seleção.
 5. **Otimização adicional:** avaliar framing binário versionado apenas se os
    resultados justificarem; testar corrupção, retransmissão, ressincronização e
    migração sem quebrar os protocolos anteriores.
