@@ -957,28 +957,33 @@ testadas nesta bancada.
 
 O nó agora compara os candidatos confirmados usando somente o enlace que ele
 próprio observa. Cada resposta de sondagem transforma a latência em uma
-pontuação de `0` a `1000`: até 50 ms vale `1000`; a pontuação cai linearmente
-até `100` no limite de 800 ms. Um timeout vale `0`. A pontuação é suavizada
+pontuação de `0` a `1000`: até 2 ms vale `1000`; de 2 a 20 ms, cada ms
+adicional custa 30 pontos (6 ms = `880`, 8 ms = `820`). Acima de 20 ms, a
+queda é mais gradual, até perto de `100` antes do timeout de 800 ms. Um timeout
+vale `0`. A pontuação é suavizada
 com média móvel exponencial, dando peso 3 à história e peso 1 à amostra nova.
 Assim, a taxa de resposta continua influenciando a métrica: perdas e timeouts
 reduzem a pontuação, sem depender de RSSI indisponível no callback ESP-NOW
 atual.
 
 Enquanto o gateway selecionado estiver saudável, um candidato alternativo só
-pode assumir se tiver pelo menos três confirmações e pontuação pelo menos 10%
-melhor que a do selecionado em três respostas consecutivas. Essa margem e a
-confirmação consecutiva evitam flapping quando A e B têm qualidade semelhante.
-Quando não há seleção ativa, candidatos confirmados são comparados pela
-pontuação; a MAC continua sendo o desempate determinístico. O relatório serial
+precisa de três confirmações, pelo menos seis amostras concluídas para cada
+rádio e vantagem superior a 10% em três respostas consecutivas. Trocas por
+qualidade só são avaliadas após 30 s na rota atual; o failover por perda de
+enlace não espera esse prazo. Sem rota ativa, a associação persistida tem
+preferência se reconfirmada; nos demais casos, vale a pontuação, com desempate
+pela MAC. O relatório serial
 passa a exibir `quality` e `quality_samples` por candidato.
 
 Para a bancada atual, com A mais distante e B próximo do Wemos, mantenha os
-dois gateways ligados e observe no D1 as linhas `quality=`. B deve acumular
-latência menor e manter pontuação maior; após três sondagens melhores e a
-margem de 10%, o nó deve imprimir `Quality switch:` e começar a enviar pelo
-gateway B, sem reiniciar. Inverta as posições para testar a decisão no sentido
-contrário. A métrica é de qualidade do enlace ESP-NOW node→gateway; ela não
-mede a UART, o Wi-Fi, o MQTT ou a disponibilidade do front-end.
+dois gateways ligados e observe no D1 as linhas `quality=`. Se B sustentar a
+vantagem exigida, procure `Quality switch:` e confirme no MQTT a troca sem
+mudança de `boot_id`. Se as latências se sobrepuserem ou a diferença for breve,
+manter A é esperado. A latência mede o tempo de ida e volta da sondagem
+ESP-NOW, incluindo processamento; não é uma medida de distância ou RSSI, nem
+de disponibilidade da UART ou do broker. A nova curva abaixo de 50 ms foi
+validada com amostras simuladas em teste nativo; a confirmação física está
+pendente.
 
 **Preparação do par B:** os ambientes `esp32dev_data_uart_fast_bench_b` e
 `esp32dev_uart_mqtt_fast_bench_b` reutilizam os firmwares rápidos e usam a
@@ -1048,6 +1053,19 @@ houve troca de volta após retirar a penalidade. O D1 foi regravado com
 `d1_mini_data_v1_dynamic_node` ao final. Passaram cinco testes nativos da suíte
 de descoberta e os builds dinâmicos e diagnósticos ESP32/ESP8266. O efeito de
 paredes no enlace real ainda precisa de ensaio sem a simulação.
+
+**Curva de baixa latência com os dois pares reais, 04/12/2026:** após gravar
+`d1_mini_data_v1_dynamic_node` no Wemos e selecionar A com B desligado, B foi
+religado sem reiniciar o nó. B (`38:3E:51:D4:0E:80`) apareceu como candidato e
+atingiu mais de seis amostras confirmadas. A teve leituras pontuais de 2–8 ms;
+B, 2–3 ms. As pontuações suavizadas observadas se sobrepuseram (A ~942–976,
+B ~942–982), sem timeouts durante a janela comparada. O nó manteve A, o mesmo
+`boot_id=4182500511` e publicou pelo gateway A até a sequência 90; não houve
+`Quality switch` nem flapping. Com esses ESP32 e nessa topologia, a diferença
+de RTT continua menor que a margem configurada. O teste comprova estabilidade
+com a curva mais sensível, mas uma preferência física por proximidade necessita
+de RSSI ou outra medição que diferencie o enlace; não reduzir a histerese apenas
+para forçar troca a partir dessas amostras sobrepostas.
 
 **Ensaio com A mais distante e B próximo, 04/12/2026:** A foi movido para
 outro cômodo antes de ligar B. Com B desligado, o nó recuperou A em cerca de
