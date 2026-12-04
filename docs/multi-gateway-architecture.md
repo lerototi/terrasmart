@@ -1031,6 +1031,37 @@ não confirma ainda uma troca causada por qualidade superior. A calibração pod
 ser refinada futuramente para diferenciar latências excelentes abaixo de 50 ms;
 não alterar essa margem sem novo teste de estabilidade.
 
+**Proteção contra trocas frequentes:** a faixa de até 50 ms foi mantida.
+Uma troca por qualidade exige pelo menos seis amostras concluídas de cada
+rádio, três respostas consecutivas do candidato com vantagem superior a 10%
+e 30 s desde a última seleção. A sequência de vantagem zera se a condição
+deixa de valer, se o candidato sofre timeout ou se a seleção muda. A espera
+de 30 s não se aplica ao failover por perda de anúncios ou de respostas.
+
+**Simulação física com os dois pares ligados:** o ambiente exclusivo de
+bancada `d1_mini_data_v1_quality_sim` adiciona 300 ms somente à pontuação do
+rádio ativo no início da janela de 45–75 s, sem atrasar respostas nem suprimir
+pacotes reais. No D1, B caiu para `792` e A (`1000`) assumiu aos 53 s, sem
+timeout. O broker recebeu em sequência `27` (B) e `28` (A), com o mesmo
+`boot_id=588599717` e intervalo de ~1,9 s. Até o fim da captura (108 s), não
+houve troca de volta após retirar a penalidade. O D1 foi regravado com
+`d1_mini_data_v1_dynamic_node` ao final. Passaram cinco testes nativos da suíte
+de descoberta e os builds dinâmicos e diagnósticos ESP32/ESP8266. O efeito de
+paredes no enlace real ainda precisa de ensaio sem a simulação.
+
+**Ensaio com A mais distante e B próximo, 04/12/2026:** A foi movido para
+outro cômodo antes de ligar B. Com B desligado, o nó recuperou A em cerca de
+3 s; o broker confirmou publicação contínua pelo rádio A com o mesmo
+`boot_id=1583413253`. Após ligar B, ambos foram descobertos e confirmados. Em
+mais de 40 s de observação, A respondeu 209 de 213 sondagens (4 timeouts; ~98,1%)
+e apresentou latências observadas de 2–8 ms. B respondeu 28 de 28 sondagens,
+com latências de 2–4 ms. As pontuações estabilizaram em A `997`, B `1000`, sem
+troca porque a diferença não ultrapassou a histerese de 10%; o broker continuou
+recebendo pelo A e não houve flapping. O teste confirma que paredes e distância
+desse local ainda não degradam suficientemente o enlace para justificar a
+troca. Para a simulação de switch já verificada, consulte o ensaio instrumentado
+acima; repetir com outra barreira física só se for conveniente e seguro.
+
 #### PR 8 — integração multi-gateway no broker compartilhado
 
 Para a evolução incremental de OTA com disponibilidade de telemetria e failover,
