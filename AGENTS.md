@@ -9,3 +9,11 @@
   comportamento existente; descreva qualquer migração ou exceção.
 - Para alterações compartilhadas, compile os ambientes afetados de ambas as
   plataformas e registre separadamente os testes reais de bancada.
+
+# Home Assistant
+
+- Antes de alterar automações, helpers ou dashboard de irrigação no Home
+  Assistant, leia `docs/home-assistant-irrigacao.md` (arquitetura, riscos,
+  limitações e checklist de teste).
+- O HA não versiona configuração; mantenha o documento acima como fonte
+  canônica e atualize-o junto com qualquer mudança no HA.
