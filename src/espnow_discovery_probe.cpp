@@ -10,6 +10,7 @@
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include "terrasmart_discovery_gateway_radio.h"
 #endif
 
 #ifndef RSSI_PROBE_CHANNEL
@@ -63,12 +64,9 @@ constexpr uint8_t PACKET_BEACON = BEACON;
 constexpr uint8_t PACKET_PROBE = PROBE;
 constexpr uint8_t PACKET_REPLY = REPLY;
 constexpr uint32_t NETWORK_ID = TERRASMART_DISCOVERY_NETWORK_ID;
-constexpr uint32_t BEACON_INTERVAL_MS = 1000;
 constexpr uint32_t PROBE_INTERVAL_MS = 2000;
 constexpr uint32_t PROBE_TIMEOUT_MS = 1000;
 constexpr uint32_t REPORT_INTERVAL_MS = 5000;
-constexpr uint8_t BROADCAST_MAC[6] = {0xff, 0xff, 0xff,
-                                      0xff, 0xff, 0xff};
 constexpr uint8_t GATEWAY_ACTIVE_MAC[6] = {
     DISCOVERY_GATEWAY_MAC_0, DISCOVERY_GATEWAY_MAC_1,
     DISCOVERY_GATEWAY_MAC_2, DISCOVERY_GATEWAY_MAC_3,
@@ -228,27 +226,6 @@ DiscoveryPacket makePacket(uint8_t type, uint32_t sequence) {
 }
 
 #if defined(ESPNOW_DISCOVERY_GATEWAY_PROBE)
-bool addBroadcastPeer() {
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, BROADCAST_MAC, sizeof(BROADCAST_MAC));
-  peerInfo.channel = RSSI_PROBE_CHANNEL;
-  peerInfo.ifidx = WIFI_IF_STA;
-  peerInfo.encrypt = false;
-  return esp_now_add_peer(&peerInfo) == ESP_OK;
-}
-
-bool addNodePeer(const uint8_t *mac) {
-  if (esp_now_is_peer_exist(mac)) {
-    return true;
-  }
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, mac, sizeof(peerInfo.peer_addr));
-  peerInfo.channel = RSSI_PROBE_CHANNEL;
-  peerInfo.ifidx = WIFI_IF_STA;
-  peerInfo.encrypt = false;
-  return esp_now_add_peer(&peerInfo) == ESP_OK;
-}
-
 void onDataSent(const uint8_t *mac, esp_now_send_status_t status) {
   if (mac != nullptr && memcmp(mac, BROADCAST_MAC, sizeof(BROADCAST_MAC)) == 0) {
     if (status == ESP_NOW_SEND_SUCCESS) {
@@ -316,14 +293,12 @@ bool initializeEspNow() {
       esp_now_register_send_cb(onDataSent) != ESP_OK) {
     return false;
   }
-  return addBroadcastPeer();
+  return ensureGatewayPeer(BROADCAST_MAC, RSSI_PROBE_CHANNEL);
 }
 
 void sendBeacon() {
   const DiscoveryPacket beacon = makePacket(PACKET_BEACON, ++beaconSequence);
-  uint8_t wire[WIRE_SIZE];
-  encode(beacon, wire);
-  if (esp_now_send(BROADCAST_MAC, wire, sizeof(wire)) != ESP_OK) {
+  if (!sendGatewayPacket(BROADCAST_MAC, beacon)) {
     ++sendQueueFailures;
   }
   nextBeaconAt = millis() + BEACON_INTERVAL_MS;
@@ -340,14 +315,12 @@ void processProbeReplies() {
     const PendingReply pending = replyQueue[tail];
     replyTail = static_cast<uint8_t>((tail + 1) % 4);
     portEXIT_CRITICAL(&replyQueueLock);
-    if (!addNodePeer(pending.mac)) {
+    if (!ensureGatewayPeer(pending.mac, RSSI_PROBE_CHANNEL)) {
       ++peerAddFailures;
       continue;
     }
     DiscoveryPacket reply = makePacket(PACKET_REPLY, pending.sequence);
-    uint8_t wire[WIRE_SIZE];
-    encode(reply, wire);
-    if (esp_now_send(pending.mac, wire, sizeof(wire)) != ESP_OK) {
+    if (!sendGatewayPacket(pending.mac, reply)) {
       ++sendQueueFailures;
     }
   }

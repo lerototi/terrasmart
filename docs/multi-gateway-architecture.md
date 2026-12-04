@@ -844,6 +844,140 @@ identifica individualmente quais das seis sequências ausentes estavam na fila o
 foram transmitidas durante a reinicialização. O resultado demonstra que a fila
 anterior não foi recuperada, coerente com a ausência de persistência e ACK UART.
 
+##### Piloto direto — descoberta integrada à telemetria v1
+
+O nó `d1_mini_data_v1_dynamic_node` (ESP8266) ou
+`esp32dev_data_v1_dynamic_node` usa o mesmo seletor do diagnóstico. No canal 1,
+aceita anúncios do perfil de dados com o `network_id` configurado, confirma
+um candidato com três respostas unicast e o usa como destino ESP-NOW. Os tipos
+4/5/6 (anúncio/sondagem/resposta) usam o mesmo formato de descoberta v2, mas
+não cruzam com os tipos 1/2/3 do diagnóstico. Um gateway de diagnóstico não
+atrai tráfego do nó de dados. A descoberta identifica a placa, sem autenticação.
+
+A última associação confirmada fica em NVS `ts-data-node` no ESP32 ou no
+offset 1024 da EEPROM emulada no ESP8266. O nó carrega a preferência no boot,
+mas precisa ouvir um anúncio e reconfirmá-la. Três falhas de sondagem ou seis
+segundos sem anúncio invalidam o candidato selecionado; o próximo precisa
+ter confirmação válida. A seleção fica estável enquanto saudável; na falta
+de preferência confirmada, desempata por MAC. Não há seleção por RSSI nesta
+etapa. A EEPROM carrega os primeiros 1088 bytes para preservar os slots MQTT;
+firmwares antigos que gravam com buffer menor podem apagar a preferência do
+nó, que nesse caso redescobre o gateway. Não há migração dos registros do probe.
+
+O nó gera uma leitura sintética `42/25/23.5` a cada ~2 s (após sondagem pendente
+quando associado), mantém `node_id` e `boot_id` durante a troca e conta os
+intervalos sem rota. Não reenvia leituras perdidas. O `queued` no serial
+significa aceitação pelo driver ESP-NOW; confira entrega no broker. O envelope
+v1, a UART e o JSON em `terrasmart/data/v1` mantêm seus formatos anteriores;
+o nó de destino fixo continua compatível com o rádio atualizado.
+
+O rádio piloto UART precisa receber a nova imagem para anunciar e responder.
+Ele para de anunciar e responder enquanto grava o próprio OTA; a descoberta
+não mede disponibilidade da UART, do front-end MQTT ou do broker. Falhas
+somente nesses trechos ainda podem deixar o nó associado ao mesmo rádio.
+O front-end existente continua usando a MAC configurada do rádio do **seu** par.
+
+**Roteiro de bancada:** para o primeiro teste, use
+`esp32dev_data_uart_fast_bench` no rádio e `esp32dev_uart_mqtt_fast_bench` no
+front-end ESP32 do par a 115200 baud. Para o ESP8266 como front-end, use
+`esp32dev_data_uart_bench` e `d1_mini_uart_mqtt_bench` (este em `platformio-tests.ini`),
+ambos a 9600. A MAC de rádio do par deve corresponder aos dois builds; os nós
+dinâmicos não recebem essa configuração. Compile e grave por USB um ambiente
+de nó de cada vez (monitor D1 a 74880, ESP32 a 115200). Exemplo:
+
+```bash
+pio run -e esp32dev_data_uart_fast_bench
+pio run -e d1_mini_data_v1_dynamic_node -t upload --upload-port /dev/ttyUSBX
+pio device monitor -e d1_mini_data_v1_dynamic_node -p /dev/ttyUSBX
+```
+
+Substitua `/dev/ttyUSBX` pela porta que aparece ao conectar somente o D1 (`pio
+device list`). Se o par rápido já está publicando com a UART a 115200, atualize
+apenas o **rádio** com o build acima; o front-end atual pode continuar em uso.
+Antes de ligar o rádio, abra um assinante com as credenciais de bancada, por
+exemplo `mosquitto_sub -h <broker> -t 'terrasmart/data/v1' -v`, acrescentando as
+opções de autenticação do broker.
+
+1. Inicie o nó sem rádio: deve mostrar `Selected: none` e contar `no_gateway`.
+   Ligue o rádio atualizado e confira `Candidate discovered` e `Selection: …
+   confirmed`, sem reiniciar o D1. No assinante, filtre pelo `node_id` derivado
+   da `Node STA MAC` exibida no D1 e confirme o `boot_id` da serial, o
+   `radio_gateway_id` do rádio selecionado, o `gateway_id` do front-end e pelo
+   menos três leituras `id=42`, `type=25`, `data=23.5` com sequências crescentes.
+   Se houver seleção sem publicação, compare `Accepted` e `uart_forwarded`
+   no rádio com `published` no front-end para isolar onde o fluxo parou.
+2. Reinicie o nó e verifique a preferência carregada, a reconfirmação antes de
+   enviar, `node_id` estável e um novo `boot_id`. Confirme também que o nó fixo
+   continua publicando pelo mesmo rádio.
+3. Configure um segundo par com sua própria MAC de rádio e UART. Desligue o
+   rádio selecionado e confirme no broker que as próximas leituras chegam pelo
+   segundo par, com o mesmo `node_id`/`boot_id` e novos IDs de gateway. Meça lacuna,
+   perdas e duplicatas e verifique que o retorno do primeiro rádio não provoca
+   alternância. Um rádio de diagnóstico sozinho não deve ser selecionado.
+
+**Verificação de código:** builds dos nós ESP32/ESP8266, rádios UART piloto,
+front-ends piloto e ambientes afetados de diagnóstico e destino fixo aprovados.
+Testes nativos de descoberta (incluindo separação de perfis), associação, dados,
+UART, OTA e identidade (17 casos, rodados por suíte) e 11 testes Python passaram.
+
+**Bancada, 03/12/2026:** `/dev/ttyUSB0` identificou o rádio ESP32
+`D4:E9:F4:02:E5:EC`. A gravação do aplicativo começou, mas o chip parou de
+responder tanto pelo PlatformIO quanto por `esptool` a 115200 baud. Na retomada,
+a serial mostrou que o rádio ainda inicializa o piloto anterior a 115200 baud,
+sem os contadores de descoberta. Repetir a atualização com o rádio alimentado
+diretamente por USB e com a UART do par temporariamente desconectada.
+
+O D1 `EC:FA:BC:D4:E7:33` foi gravado e verificado em `/dev/ttyUSB1`. A serial
+confirmou o firmware dinâmico no canal 1 (`network_id=0x54530101`), com
+`Selected: none`, `queued=0`, `no_gateway` subindo e `send_errors=0`. A etapa
+sem gateway foi confirmada; a descoberta e a publicação no broker aguardam o
+rádio atualizado.
+
+**Repetição com a UART isolada:** a gravação USB do rádio voltou a falhar;
+a tentativa a 115200 baud reportou interrupção do fluxo serial. O rádio ainda
+inicializou com a imagem anterior. O front-end `gw-383E51D3E374` apareceu em
+`/dev/ttyUSB2` e confirmou `WiFi=1 MQTT=1` e UART a 115200 baud. O próximo caminho
+é reconectar a UART e usar o [OTA do rádio piloto](ota.md#ota-do-gateway-de-rádio-piloto),
+com a imagem `esp32dev_data_uart_fast_bench` e `target: 1`.
+
+**Bancada ponta a ponta aprovada, 03/12/2026:** após reconectar a UART, o OTA
+de 775.888 bytes terminou com `OTA target 1: complete`. Quando o rádio voltou,
+o D1 descobriu `D4:E9:F4:02:E5:EC` e registrou `Selection: … confirmed`, sem
+reiniciar. O rádio registrou 93 leituras aceitas e encaminhadas no intervalo
+observado, sem rejeições, descartes de fila/UART ou erros de descoberta. Um
+assinante MQTT independente recebeu ao vivo as sequências 231–233 em
+`terrasmart/data/v1`, com `node_id=node-ECFABCD4E733`, `boot_id=2608949398`
+(igual ao da serial do D1), `radio_gateway_id=rgw-D4E9F402E5EC`,
+`gateway_id=gw-383E51D3E374` e `reading={id:42,type:25,data:23.5}`. O ensaio
+confirma descoberta, associação e início automático de telemetria sintética;
+a reconfirmação após reboot do nó e a troca para um segundo par não foram
+testadas nesta bancada.
+
+**Preparação do par B:** os ambientes `esp32dev_data_uart_fast_bench_b` e
+`esp32dev_uart_mqtt_fast_bench_b` reutilizam os firmwares rápidos e usam a
+identidade de rádio `38:3E:51:D4:0E:80`. Ambos foram gravados por USB a 115200
+baud com hash verificado, respectivamente em `/dev/ttyUSB0` (rádio) e
+`/dev/ttyUSB2` (MQTT, `gw-383E51D3E558`). As portas podem mudar; confirme a MAC
+antes de regravar. Ambos inicializaram com UART a 115200; o front-end B conectou
+ao Wi-Fi e ao MQTT. Ao iniciar o monitor do D1, o nó reiniciou, descobriu os
+dois rádios e selecionou novamente A. B respondeu às sondagens sem erros; o
+broker recebeu as sequências 15–17 pelo par A com `boot_id=2142872547`. A entrega
+de telemetria pela UART do par B e a troca sem reiniciar o D1 ainda serão
+verificadas no próximo ensaio.
+
+**Troca A → B:** com a UART física de B conectada, o desligamento do par A
+fez o D1 passar a publicar pelo par B (`gw-383E51D3E558`,
+`rgw-383E51D40E80`) com o mesmo `node_id` e `boot_id=2142872547`. O assinante
+MQTT independente mediu 7,97 s entre a última leitura de A (`23951`) e a
+primeira de B (`23955`): as sequências `23952`–`23954` não chegaram. B
+continuou publicando em sequência. O retorno de A ainda precisa ser observado
+para verificar que o nó mantém B enquanto estiver saudável.
+
+Após religar A, o assinante observou mais de 40 leituras consecutivas por B,
+até a sequência `24002`, sem nova leitura por A. A ausência de alternância
+confirma a estabilidade da seleção enquanto B permanece saudável; a volta do
+rádio A não causou flapping.
+
 #### PR 8 — integração multi-gateway no broker compartilhado
 
 Para a evolução incremental de OTA com disponibilidade de telemetria e failover,
