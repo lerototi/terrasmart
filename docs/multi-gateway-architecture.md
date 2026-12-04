@@ -1017,6 +1017,20 @@ Testes nativos de qualidade, suítes nativas, Python e builds ESP32/ESP8266 do
 nó dinâmico passaram. A validação física dessa nova regra ainda depende de
 aproximar B, observar a troca sem desligar A e depois inverter as posições.
 
+**Primeira bancada da métrica, 04/12/2026:** com A a aproximadamente 3 m e B a
+aproximadamente 20 cm do D1 `EC:FA:BC:D4:E7:33`, ambos alimentados e ativos,
+o firmware `feature/espnow-gateway-quality-selection` foi gravado no Wemos em
+`/dev/ttyUSB1`. Os dois candidatos foram descobertos e confirmados. A mediu
+latência de 2–3 ms e B também 2–3 ms; ambos permaneceram em `quality=1000`, sem
+timeouts, com `quality_samples` crescendo. A associação persistida de A foi
+reconfirmada, o nó publicou sem `send_errors` e permaneceu selecionado em A
+durante aproximadamente 42 s de observação. Não houve `Quality switch` nem
+flapping, comportamento esperado porque a diferença observada não atingiu a
+margem de 10%. O ensaio confirma estabilidade e coleta dos indicadores, mas
+não confirma ainda uma troca causada por qualidade superior. A calibração pode
+ser refinada futuramente para diferenciar latências excelentes abaixo de 50 ms;
+não alterar essa margem sem novo teste de estabilidade.
+
 #### PR 8 — integração multi-gateway no broker compartilhado
 
 Para a evolução incremental de OTA com disponibilidade de telemetria e failover,
