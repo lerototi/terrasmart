@@ -71,6 +71,13 @@ de produção nessa bancada. O OTA dos nodes permanece para outra etapa.
 
 ## OTA do gateway de rádio piloto
 
+Para o par ESP32 de dados v1 a 115200 baud, os ambientes recomendados são
+`esp32dev_data_v1_radio_gateway` (target `1`) e `esp32dev_data_v1_mqtt_gateway`
+(target `0`). Ambos continuam usando `terrasmart/pilot/ota`, com a mesma
+configuração persistida e o mesmo layout de flash. Os nomes históricos de
+bancada continuam disponíveis em `platformio-tests.ini`; o script de release
+seleciona a configuração correspondente automaticamente.
+
 Os ambientes `esp32dev_data_uart_bench` e `esp32dev_data_uart_pilot` passam a
 receber pela UART o protocolo OTA já usado em produção (`!TSOTA:`), em blocos
 de até 180 bytes com ACK e até cinco tentativas. O front-end MQTT e o rádio

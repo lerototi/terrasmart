@@ -2,6 +2,7 @@
 #include <string.h>
 #include "terrasmart_discovery_packet.h"
 #include "terrasmart_discovery_association.h"
+#include "terrasmart_discovery_quality.h"
 #if defined(TERRASMART_DISCOVERY_DATA_PILOT)
 #include "terrasmart_pilot_reading.h"
 #endif
@@ -57,6 +58,9 @@ struct Candidate {
   uint32_t latency;
   uint8_t successes;
   uint8_t failures;
+  uint16_t qualityScore;
+  uint8_t qualitySamples;
+  uint8_t betterSamples;
 };
 
 Event queue[QUEUE_SIZE];
@@ -73,6 +77,7 @@ void unlockQueue() {}
 #endif
 Candidate candidates[MAX_CANDIDATES] = {};
 int8_t selected = -1, pending = -1;
+uint32_t selectedAt = 0;
 uint8_t nextCandidate = 0;
 uint8_t preferredProbeAttempts = 0;
 uint32_t sequence = 0, pendingSequence = 0, pendingAt = 0;
@@ -214,6 +219,8 @@ void serviceReading(uint32_t now) {
 void setSelected(int8_t index) {
   if (selected == index) return;
   selected = index;
+  selectedAt = millis();
+  for (auto &candidate : candidates) candidate.betterSamples = 0;
   Serial.print("Selection: ");
   if (index < 0) Serial.println("none");
   else {
@@ -223,6 +230,25 @@ void setSelected(int8_t index) {
       Serial.println("Association persistence failed");
     else
       Serial.println("Confirmed association saved");
+  }
+}
+
+void considerQualitySwitch(int8_t replied, uint32_t now) {
+  if (selected < 0) return;
+  const Candidate &active = candidates[selected];
+  for (uint8_t i = 0; i < MAX_CANDIDATES; ++i) {
+    Candidate &c = candidates[i];
+    if (i == selected || !c.used) continue;
+    const bool eligible = c.successes >= CONFIRMATIONS && now - c.lastBeacon < EXPIRY_MS &&
+        now - active.lastBeacon < EXPIRY_MS &&
+        quality::eligible(now, selectedAt, c.qualityScore, c.qualitySamples,
+                          active.qualityScore, active.qualitySamples);
+    if (!quality::observeAdvantage(c.betterSamples, eligible, i == replied)) continue;
+    Serial.print("Quality switch: "); printMac(c.mac);
+    Serial.print(" score="); Serial.print(c.qualityScore);
+    Serial.print(" selected_score="); Serial.println(active.qualityScore);
+    setSelected(i);
+    break;
   }
 }
 
@@ -271,9 +297,25 @@ void processEvents() {
       Candidate &c = candidates[index];
       c.latency = millis() - pendingAt;
       ++c.replies;
+      uint32_t scoredLatency = c.latency;
+#if defined(TERRASMART_QUALITY_BENCH_SIM)
+      // Score-only impairment: preserve the real packets and failover timers.
+      static uint8_t impairedMac[6] = {};
+      const uint32_t uptime = millis();
+      if (uptime >= 45000 && uptime < 75000) {
+        if (!association::validMac(impairedMac) && selected >= 0) {
+          memcpy(impairedMac, candidates[selected].mac, sizeof(impairedMac));
+          Serial.print("Quality simulation target: "); printMac(impairedMac); Serial.println();
+        }
+        if (!memcmp(c.mac, impairedMac, sizeof(impairedMac))) scoredLatency += 300;
+      }
+#endif
+      c.qualityScore = quality::onReply(c.qualityScore, c.qualitySamples,
+                                        scoredLatency, TIMEOUT_MS);
       c.failures = 0;
       if (c.successes < CONFIRMATIONS) ++c.successes;
       pending = -1;
+      considerQualitySwitch(index, millis());
     } else ++unmatched;
   }
 }
@@ -282,6 +324,8 @@ void serviceCandidates(uint32_t now) {
   if (pending >= 0 && now - pendingAt >= TIMEOUT_MS) {
     Candidate &c = candidates[pending];
     ++c.timeouts;
+    c.qualityScore = quality::onTimeout(c.qualityScore, c.qualitySamples);
+    c.betterSamples = 0;
     c.successes = 0;
     if (c.failures < FAIL_LIMIT) ++c.failures;
     if (c.failures >= FAIL_LIMIT) {
@@ -293,6 +337,7 @@ void serviceCandidates(uint32_t now) {
       }
     }
     pending = -1;
+    considerQualitySwitch(-1, now);
   }
   for (uint8_t i = 0; i < MAX_CANDIDATES; ++i) {
     Candidate &c = candidates[i];
@@ -318,7 +363,9 @@ void serviceCandidates(uint32_t now) {
         best = i;
         break;
       }
-      if (best < 0 || memcmp(candidates[i].mac, candidates[best].mac, 6) < 0)
+      if (best < 0 || candidates[i].qualityScore > candidates[best].qualityScore ||
+          (candidates[i].qualityScore == candidates[best].qualityScore &&
+           memcmp(candidates[i].mac, candidates[best].mac, 6) < 0))
         best = i;
     }
     if (best >= 0) setSelected(best);
@@ -389,7 +436,9 @@ void report() {
     Serial.print(" timeouts="); Serial.print(c.timeouts);
     Serial.print(" confirmations="); Serial.print(c.successes);
     Serial.print(" failures="); Serial.print(c.failures);
-    Serial.print(" latency_ms="); Serial.println(c.latency);
+    Serial.print(" latency_ms="); Serial.print(c.latency);
+    Serial.print(" quality="); Serial.print(c.qualityScore);
+    Serial.print(" quality_samples="); Serial.println(c.qualitySamples);
   }
 }
 } // namespace

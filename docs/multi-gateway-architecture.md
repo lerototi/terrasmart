@@ -675,8 +675,8 @@ Ligação entre dois ESP32 do piloto (ambos com GND comum):
 | GND | GND |
 
 ```bash
-pio run -e esp32dev_data_uart_bench
-pio run -e esp32dev_uart_mqtt_pilot_local
+pio run -c platformio-tests.ini -e esp32dev_data_uart_bench
+pio run -c platformio-tests.ini -e esp32dev_uart_mqtt_pilot_local
 pio test -c platformio-native.ini -e native -f test_uart_v1
 ```
 
@@ -878,17 +878,17 @@ somente nesses trechos ainda podem deixar o nó associado ao mesmo rádio.
 O front-end existente continua usando a MAC configurada do rádio do **seu** par.
 
 **Roteiro de bancada:** para o primeiro teste, use
-`esp32dev_data_uart_fast_bench` no rádio e `esp32dev_uart_mqtt_fast_bench` no
+`esp32dev_data_v1_radio_gateway` no rádio e `esp32dev_data_v1_mqtt_gateway` no
 front-end ESP32 do par a 115200 baud. Para o ESP8266 como front-end, use
-`esp32dev_data_uart_bench` e `d1_mini_uart_mqtt_bench` (este em `platformio-tests.ini`),
+`esp32dev_data_uart_bench` e `d1_mini_uart_mqtt_bench` (ambos em `platformio-tests.ini`),
 ambos a 9600. A MAC de rádio do par deve corresponder aos dois builds; os nós
 dinâmicos não recebem essa configuração. Compile e grave por USB um ambiente
 de nó de cada vez (monitor D1 a 74880, ESP32 a 115200). Exemplo:
 
 ```bash
-pio run -e esp32dev_data_uart_fast_bench
-pio run -e d1_mini_data_v1_dynamic_node -t upload --upload-port /dev/ttyUSBX
-pio device monitor -e d1_mini_data_v1_dynamic_node -p /dev/ttyUSBX
+pio run -e esp32dev_data_v1_radio_gateway
+pio run -c platformio-tests.ini -e d1_mini_data_v1_dynamic_node -t upload --upload-port /dev/ttyUSBX
+pio device monitor -b 74880 -p /dev/ttyUSBX
 ```
 
 Substitua `/dev/ttyUSBX` pela porta que aparece ao conectar somente o D1 (`pio
@@ -953,6 +953,38 @@ confirma descoberta, associação e início automático de telemetria sintética
 a reconfirmação após reboot do nó e a troca para um segundo par não foram
 testadas nesta bancada.
 
+##### Seleção por qualidade observada
+
+O nó agora compara os candidatos confirmados usando somente o enlace que ele
+próprio observa. Cada resposta de sondagem transforma a latência em uma
+pontuação de `0` a `1000`: até 2 ms vale `1000`; de 2 a 20 ms, cada ms
+adicional custa 30 pontos (6 ms = `880`, 8 ms = `820`). Acima de 20 ms, a
+queda é mais gradual, até perto de `100` antes do timeout de 800 ms. Um timeout
+vale `0`. A pontuação é suavizada
+com média móvel exponencial, dando peso 3 à história e peso 1 à amostra nova.
+Assim, a taxa de resposta continua influenciando a métrica: perdas e timeouts
+reduzem a pontuação, sem depender de RSSI indisponível no callback ESP-NOW
+atual.
+
+Enquanto o gateway selecionado estiver saudável, um candidato alternativo só
+precisa de três confirmações, pelo menos seis amostras concluídas para cada
+rádio e vantagem superior a 10% em três respostas consecutivas. Trocas por
+qualidade só são avaliadas após 30 s na rota atual; o failover por perda de
+enlace não espera esse prazo. Sem rota ativa, a associação persistida tem
+preferência se reconfirmada; nos demais casos, vale a pontuação, com desempate
+pela MAC. O relatório serial
+passa a exibir `quality` e `quality_samples` por candidato.
+
+Para a bancada atual, com A mais distante e B próximo do Wemos, mantenha os
+dois gateways ligados e observe no D1 as linhas `quality=`. Se B sustentar a
+vantagem exigida, procure `Quality switch:` e confirme no MQTT a troca sem
+mudança de `boot_id`. Se as latências se sobrepuserem ou a diferença for breve,
+manter A é esperado. A latência mede o tempo de ida e volta da sondagem
+ESP-NOW, incluindo processamento; não é uma medida de distância ou RSSI, nem
+de disponibilidade da UART ou do broker. A nova curva abaixo de 50 ms foi
+validada com amostras simuladas em teste nativo; a confirmação física está
+pendente.
+
 **Preparação do par B:** os ambientes `esp32dev_data_uart_fast_bench_b` e
 `esp32dev_uart_mqtt_fast_bench_b` reutilizam os firmwares rápidos e usam a
 identidade de rádio `38:3E:51:D4:0E:80`. Ambos foram gravados por USB a 115200
@@ -977,6 +1009,76 @@ Após religar A, o assinante observou mais de 40 leituras consecutivas por B,
 até a sequência `24002`, sem nova leitura por A. A ausência de alternância
 confirma a estabilidade da seleção enquanto B permanece saudável; a volta do
 rádio A não causou flapping.
+
+**Implementação da seleção por qualidade:** o nó passou a calcular `quality`
+de `0` a `1000` a partir da latência das sondagens e dos timeouts, com média
+móvel exponencial (histórico com peso 3). Respostas até 50 ms recebem `1000`;
+respostas até o timeout de 800 ms degradam linearmente até `100`; timeout
+recebe `0`. Um candidato alternativo precisa estar confirmado, superar o
+selecionado em 10% e repetir essa vantagem em três sondagens consecutivas para
+causar a troca. O relatório exibe `quality` e `quality_samples`; a regra não
+usa RSSI, pois o callback ESP-NOW das plataformas atuais não o fornece.
+Testes nativos de qualidade, suítes nativas, Python e builds ESP32/ESP8266 do
+nó dinâmico passaram. A validação física dessa nova regra ainda depende de
+aproximar B, observar a troca sem desligar A e depois inverter as posições.
+
+**Primeira bancada da métrica, 04/12/2026:** com A a aproximadamente 3 m e B a
+aproximadamente 20 cm do D1 `EC:FA:BC:D4:E7:33`, ambos alimentados e ativos,
+o firmware `feature/espnow-gateway-quality-selection` foi gravado no Wemos em
+`/dev/ttyUSB1`. Os dois candidatos foram descobertos e confirmados. A mediu
+latência de 2–3 ms e B também 2–3 ms; ambos permaneceram em `quality=1000`, sem
+timeouts, com `quality_samples` crescendo. A associação persistida de A foi
+reconfirmada, o nó publicou sem `send_errors` e permaneceu selecionado em A
+durante aproximadamente 42 s de observação. Não houve `Quality switch` nem
+flapping, comportamento esperado porque a diferença observada não atingiu a
+margem de 10%. O ensaio confirma estabilidade e coleta dos indicadores, mas
+não confirma ainda uma troca causada por qualidade superior. A calibração pode
+ser refinada futuramente para diferenciar latências excelentes abaixo de 50 ms;
+não alterar essa margem sem novo teste de estabilidade.
+
+**Proteção contra trocas frequentes:** a faixa de até 50 ms foi mantida.
+Uma troca por qualidade exige pelo menos seis amostras concluídas de cada
+rádio, três respostas consecutivas do candidato com vantagem superior a 10%
+e 30 s desde a última seleção. A sequência de vantagem zera se a condição
+deixa de valer, se o candidato sofre timeout ou se a seleção muda. A espera
+de 30 s não se aplica ao failover por perda de anúncios ou de respostas.
+
+**Simulação física com os dois pares ligados:** o ambiente exclusivo de
+bancada `d1_mini_data_v1_quality_sim` adiciona 300 ms somente à pontuação do
+rádio ativo no início da janela de 45–75 s, sem atrasar respostas nem suprimir
+pacotes reais. No D1, B caiu para `792` e A (`1000`) assumiu aos 53 s, sem
+timeout. O broker recebeu em sequência `27` (B) e `28` (A), com o mesmo
+`boot_id=588599717` e intervalo de ~1,9 s. Até o fim da captura (108 s), não
+houve troca de volta após retirar a penalidade. O D1 foi regravado com
+`d1_mini_data_v1_dynamic_node` ao final. Passaram cinco testes nativos da suíte
+de descoberta e os builds dinâmicos e diagnósticos ESP32/ESP8266. O efeito de
+paredes no enlace real ainda precisa de ensaio sem a simulação.
+
+**Curva de baixa latência com os dois pares reais, 04/12/2026:** após gravar
+`d1_mini_data_v1_dynamic_node` no Wemos e selecionar A com B desligado, B foi
+religado sem reiniciar o nó. B (`38:3E:51:D4:0E:80`) apareceu como candidato e
+atingiu mais de seis amostras confirmadas. A teve leituras pontuais de 2–8 ms;
+B, 2–3 ms. As pontuações suavizadas observadas se sobrepuseram (A ~942–976,
+B ~942–982), sem timeouts durante a janela comparada. O nó manteve A, o mesmo
+`boot_id=4182500511` e publicou pelo gateway A até a sequência 90; não houve
+`Quality switch` nem flapping. Com esses ESP32 e nessa topologia, a diferença
+de RTT continua menor que a margem configurada. O teste comprova estabilidade
+com a curva mais sensível, mas uma preferência física por proximidade necessita
+de RSSI ou outra medição que diferencie o enlace; não reduzir a histerese apenas
+para forçar troca a partir dessas amostras sobrepostas.
+
+**Ensaio com A mais distante e B próximo, 04/12/2026:** A foi movido para
+outro cômodo antes de ligar B. Com B desligado, o nó recuperou A em cerca de
+3 s; o broker confirmou publicação contínua pelo rádio A com o mesmo
+`boot_id=1583413253`. Após ligar B, ambos foram descobertos e confirmados. Em
+mais de 40 s de observação, A respondeu 209 de 213 sondagens (4 timeouts; ~98,1%)
+e apresentou latências observadas de 2–8 ms. B respondeu 28 de 28 sondagens,
+com latências de 2–4 ms. As pontuações estabilizaram em A `997`, B `1000`, sem
+troca porque a diferença não ultrapassou a histerese de 10%; o broker continuou
+recebendo pelo A e não houve flapping. O teste confirma que paredes e distância
+desse local ainda não degradam suficientemente o enlace para justificar a
+troca. Para a simulação de switch já verificada, consulte o ensaio instrumentado
+acima; repetir com outra barreira física só se for conveniente e seguro.
 
 #### PR 8 — integração multi-gateway no broker compartilhado
 

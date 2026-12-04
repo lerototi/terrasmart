@@ -14,18 +14,17 @@ The supported PlatformIO environments are:
 - `d1_mini_mqtt_gateway`: Wemos D1 mini Pro (ESP8266EX) Wi-Fi/MQTT front-end gateway.
 - `esp32dev_mqtt_gateway`: ESP32 DevKit V1 Wi-Fi/MQTT front-end gateway.
 
-`platformio.ini` also lists the current ESP32-to-ESP32 UART/MQTT bench pilots,
-marked `[TESTE]` in the configuration. They are experimental and do not replace
-the production FDRS firmware. Build or select them directly in PlatformIO:
+`platformio.ini` also lists the two halves of the **Data v1 gateway release
+candidate**. They share the radio's configured STA MAC and use UART at 115200
+baud. The existing FDRS gateway targets remain available.
 
 ```bash
-pio run -e esp32dev_data_uart_bench
-pio run -e esp32dev_uart_mqtt_pilot_local
-pio run -e esp32dev_data_v1_bench_node
+pio run -e esp32dev_data_v1_radio_gateway
+pio run -e esp32dev_data_v1_mqtt_gateway
 ```
 
 Add `-t upload --upload-port /dev/ttyUSBx` to upload to a verified device.
-Other diagnostics use `platformio-tests.ini` (for example,
+Bench and diagnostic builds use `platformio-tests.ini` (for example,
 `pio run -c platformio-tests.ini -e esp32dev_discovery_gateway_probe`).
 Unit tests use `platformio-native.ini`.
 
@@ -67,7 +66,8 @@ the same line before testing registration.
 Use `d1_mini_data_v1_dynamic_node` (ESP8266) or `esp32dev_data_v1_dynamic_node`
 (ESP32) for a synthetic sensor that discovers the updated UART pilot radio
 gateway without a compiled destination MAC. The paired MQTT gateway publishes
-the readings to `terrasmart/data/v1`. See the
+the readings to `terrasmart/data/v1`. Build the synthetic node with
+`pio run -c platformio-tests.ini -e d1_mini_data_v1_dynamic_node`. See the
 [bench procedure](docs/multi-gateway-architecture.md#piloto-direto--descoberta-integrada-à-telemetria-v1)
 for compatible environments and how to verify association and failover.
 
