@@ -9,9 +9,15 @@
 #define FDRS_ESPNOW_CHANNEL 1
 #include "terrasmart_ota.h"
 #include "terrasmart_pilot_uart_lines.h"
+#include "terrasmart_discovery_association.h"
+#include "terrasmart_discovery_gateway_radio.h"
 #endif
 #endif
+#if defined(ESPNOW_DATA_PILOT_NODE)
+#include "terrasmart_pilot_reading.h"
+#else
 #include <fdrs_datatypes.h>
+#endif
 
 #if defined(ESPNOW_DATA_PILOT_NODE) && defined(ESP8266)
 #include <ESP8266WiFi.h>
@@ -61,31 +67,61 @@ void onSent(const uint8_t *, esp_now_send_status_t status) {
 }
 #endif
 void sendReading() {
-  // Synthetic FDRS reading keeps sensor wiring independent from the radio test.
-  DataReading reading = {};
-  reading.id = 42; reading.t = LEVEL_T; reading.d = 23.5f;
-  Frame frame = {};
-  frame.networkId = NETWORK_ID;
-  memcpy(frame.source, ownMac, 6); memcpy(frame.destination, gatewayMac, 6);
-  frame.sequence = ++sequence; frame.bootId = bootId; frame.hopLimit = 1;
-  frame.reading = {reading.id, reading.t, reading.d};
   uint8_t wire[FRAME_SIZE];
-  if (!encode(frame, wire, sizeof(wire)) ||
+  if (!terras_smart_pilot::encodeReading(ownMac, gatewayMac, bootId, ++sequence, wire) ||
       esp_now_send(const_cast<uint8_t *>(gatewayMac), wire, sizeof(wire)) != 0)
     ++queueErrors;
-  nextSend = millis() + 2000;
+  nextSend = millis() + terras_smart_pilot::READING_INTERVAL_MS;
 }
 #else
 constexpr uint8_t QUEUE_SIZE = 8;
-struct Event { uint8_t source[6]; uint8_t wire[FRAME_SIZE]; };
+struct Event { uint8_t source[6]; uint8_t length; uint8_t wire[FRAME_SIZE]; };
 Event queue[QUEUE_SIZE];
 uint8_t head = 0, tail = 0;
 uint32_t drops = 0, invalidLength = 0, accepted = 0, invalid = 0;
 #if defined(TERRASMART_PILOT_UART_BRIDGE)
+namespace discovery = terras_smart_discovery;
 HardwareSerial pilotUart(1);
 uint32_t uartForwarded = 0, uartDrops = 0;
 uint32_t otaLastActivity = 0, otaTelemetryDrops = 0;
 terrasSmartPilotUart::Parser otaLines;
+uint32_t nextBeacon = 0, beaconSequence = 0;
+uint32_t discoveryReplies = 0, discoveryErrors = 0;
+constexpr uint8_t MAX_REPLY_PEERS = 8;
+uint8_t replyPeers[MAX_REPLY_PEERS][6] = {};
+uint8_t nextReplyPeer = 0;
+
+bool ensureReplyPeer(const uint8_t *mac) {
+  if (esp_now_is_peer_exist(mac)) return true;
+  // Keep the table bounded even if many different nodes probe this radio.
+  auto &slot = replyPeers[nextReplyPeer];
+  if (discovery::association::validMac(slot) && esp_now_del_peer(slot) != ESP_OK) return false;
+  memset(slot, 0, sizeof(slot));
+  if (!discovery::ensureGatewayPeer(mac, CHANNEL)) return false;
+  memcpy(slot, mac, sizeof(slot));
+  nextReplyPeer = (nextReplyPeer + 1) % MAX_REPLY_PEERS;
+  return true;
+}
+
+void serviceBeacon(uint32_t now) {
+  if (TerraSmartOta::updaterStarted || static_cast<int32_t>(now - nextBeacon) < 0) return;
+  nextBeacon = now + discovery::BEACON_INTERVAL_MS;
+  if (!discovery::sendGatewayPacket(discovery::BROADCAST_MAC,
+          {discovery::BEACON, CHANNEL, NETWORK_ID, ++beaconSequence}, discovery::Profile::DATA_PILOT))
+    ++discoveryErrors;
+}
+
+void processDiscovery(const Event &event) {
+  discovery::Packet packet;
+  const auto result = discovery::decode(event.wire, event.length, CHANNEL, NETWORK_ID,
+                                        packet, discovery::Profile::DATA_PILOT);
+  if (result != discovery::DecodeResult::OK || packet.type != discovery::PROBE ||
+      !discovery::association::validMac(event.source) || TerraSmartOta::updaterStarted) return;
+  if (ensureReplyPeer(event.source) && discovery::sendGatewayPacket(event.source,
+          {discovery::REPLY, CHANNEL, NETWORK_ID, packet.sequence}, discovery::Profile::DATA_PILOT))
+    ++discoveryReplies;
+  else ++discoveryErrors;
+}
 
 void servicePilotOta() {
   unsigned count = 0;
@@ -132,29 +168,37 @@ void servicePilotOta() {
 #endif
 portMUX_TYPE queueLock = portMUX_INITIALIZER_UNLOCKED;
 void onReceived(const uint8_t *mac, const uint8_t *data, int length) {
+  bool supportedLength = length == static_cast<int>(FRAME_SIZE);
+#if defined(TERRASMART_PILOT_UART_BRIDGE)
+  supportedLength = supportedLength || length == static_cast<int>(discovery::WIRE_SIZE);
+#endif
   portENTER_CRITICAL(&queueLock);
-  if (!mac || !data || length != static_cast<int>(FRAME_SIZE)) {
+  if (!mac || !data || !supportedLength) {
     ++invalidLength;
   } else {
     uint8_t next = (head + 1) % QUEUE_SIZE;
     if (next == tail) ++drops;
     else {
       memcpy(queue[head].source, mac, 6);
-      memcpy(queue[head].wire, data, FRAME_SIZE);
+      queue[head].length = static_cast<uint8_t>(length);
+      memcpy(queue[head].wire, data, length);
       head = next;
     }
   }
   portEXIT_CRITICAL(&queueLock);
 }
 void processEvents() {
-  while (true) {
+  for (uint8_t i = 0; i < QUEUE_SIZE; ++i) {
     Event event;
     portENTER_CRITICAL(&queueLock);
     if (tail == head) { portEXIT_CRITICAL(&queueLock); break; }
     event = queue[tail]; tail = (tail + 1) % QUEUE_SIZE;
     portEXIT_CRITICAL(&queueLock);
+#if defined(TERRASMART_PILOT_UART_BRIDGE)
+    if (event.length == discovery::WIRE_SIZE) { processDiscovery(event); continue; }
+#endif
     Frame frame = {};
-    if (!decode(event.wire, sizeof(event.wire), NETWORK_ID, ownMac, frame) ||
+    if (!decode(event.wire, event.length, NETWORK_ID, ownMac, frame) ||
         memcmp(event.source, frame.source, 6) != 0) { ++invalid; continue; }
     // Explicit conversion keeps FDRS's in-memory field order off the wire.
     DataReading reading = {};
@@ -251,6 +295,12 @@ void setup() {
   if (result != ESP_OK) {
     Serial.printf("ESP-NOW receive callback registration failed: %d\n", static_cast<int>(result)); return;
   }
+#if defined(TERRASMART_PILOT_UART_BRIDGE)
+  if (!discovery::ensureGatewayPeer(discovery::BROADCAST_MAC, CHANNEL)) {
+    Serial.println("Discovery broadcast peer initialization failed"); return;
+  }
+  nextBeacon = millis() + ownMac[5] * 3U;
+#endif
 #endif
   Serial.print("STA MAC: "); printMac(ownMac); Serial.println();
   Serial.print("Gateway factory STA MAC: "); printMac(gatewayMac); Serial.println();
@@ -274,6 +324,7 @@ void loop() {
 #else
 #if defined(TERRASMART_PILOT_UART_BRIDGE)
   servicePilotOta();
+  serviceBeacon(millis());
 #endif
   processEvents();
   if (now - lastReport >= 5000) {
@@ -288,6 +339,8 @@ void loop() {
     Serial.print(" uart_forwarded="); Serial.print(uartForwarded);
     Serial.print(" uart_drops="); Serial.print(uartDrops);
     Serial.print(" ota_drops="); Serial.print(otaTelemetryDrops);
+    Serial.print(" discovery_replies="); Serial.print(discoveryReplies);
+    Serial.print(" discovery_errors="); Serial.print(discoveryErrors);
 #endif
     Serial.println();
   }

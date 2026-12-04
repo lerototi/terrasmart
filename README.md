@@ -62,6 +62,15 @@ The relay node and the ESP32 ESP-NOW gateway are both fixed to radio channel 1
 relay monitor must show `ESP-NOW channel: 1`, and the gateway monitor must show
 the same line before testing registration.
 
+## Dynamic ESP-NOW data pilot
+
+Use `d1_mini_data_v1_dynamic_node` (ESP8266) or `esp32dev_data_v1_dynamic_node`
+(ESP32) for a synthetic sensor that discovers the updated UART pilot radio
+gateway without a compiled destination MAC. The paired MQTT gateway publishes
+the readings to `terrasmart/data/v1`. See the
+[bench procedure](docs/multi-gateway-architecture.md#piloto-direto--descoberta-integrada-à-telemetria-v1)
+for compatible environments and how to verify association and failover.
+
 ## Wi-Fi and MQTT gateways
 
 The setup portal and runtime configuration are implemented once in

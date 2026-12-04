@@ -2,6 +2,9 @@
 #include <string.h>
 #include "terrasmart_discovery_packet.h"
 #include "terrasmart_discovery_association.h"
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#include "terrasmart_pilot_reading.h"
+#endif
 
 #if defined(ESP8266)
 #include <ESP8266WiFi.h>
@@ -20,6 +23,18 @@ constexpr uint8_t CHANNEL = 1;
 using namespace terras_smart_discovery;
 namespace association = terras_smart_discovery::association;
 constexpr uint32_t NETWORK_ID = TERRASMART_DISCOVERY_NETWORK_ID;
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+constexpr Profile PROFILE = Profile::DATA_PILOT;
+constexpr size_t ASSOCIATION_OFFSET = 1024; // After both MQTT config slots.
+constexpr char ASSOCIATION_NAMESPACE[] = "ts-data-node";
+uint8_t ownMac[6] = {};
+uint32_t bootId = 0, readingSequence = 0, nextReading = 0;
+uint32_t readingsQueued = 0, readingsSkipped = 0, readingErrors = 0;
+#else
+constexpr Profile PROFILE = Profile::DIAGNOSTIC;
+constexpr size_t ASSOCIATION_OFFSET = 0;
+constexpr char ASSOCIATION_NAMESPACE[] = "ts-discovery";
+#endif
 constexpr uint8_t MAX_CANDIDATES = 4;
 constexpr uint8_t QUEUE_SIZE = 16;
 constexpr uint32_t EXPIRY_MS = 6000;
@@ -73,10 +88,10 @@ Preferences associationPreferences;
 bool loadAssociation() {
   uint8_t bytes[association::WIRE_SIZE] = {};
 #if defined(ESP8266)
-  EEPROM.begin(64);
-  for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = EEPROM.read(i);
+  EEPROM.begin(ASSOCIATION_OFFSET + 64);
+  for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = EEPROM.read(ASSOCIATION_OFFSET + i);
 #elif defined(ESP32)
-  if (!associationPreferences.begin("ts-discovery", true)) return false;
+  if (!associationPreferences.begin(ASSOCIATION_NAMESPACE, true)) return false;
   const size_t count = associationPreferences.getBytes("assoc", bytes, sizeof(bytes));
   associationPreferences.end();
   if (count != sizeof(bytes)) return false;
@@ -101,10 +116,10 @@ bool saveAssociation(const uint8_t *mac) {
   uint8_t bytes[association::WIRE_SIZE] = {};
   if (!association::encode(record, bytes, sizeof(bytes))) return false;
 #if defined(ESP8266)
-  for (size_t i = 0; i < sizeof(bytes); ++i) EEPROM.write(i, bytes[i]);
+  for (size_t i = 0; i < sizeof(bytes); ++i) EEPROM.write(ASSOCIATION_OFFSET + i, bytes[i]);
   if (!EEPROM.commit()) return false;
 #elif defined(ESP32)
-  if (!associationPreferences.begin("ts-discovery", false)) return false;
+  if (!associationPreferences.begin(ASSOCIATION_NAMESPACE, false)) return false;
   const size_t written = associationPreferences.putBytes("assoc", bytes, sizeof(bytes));
   associationPreferences.end();
   if (written != sizeof(bytes)) return false;
@@ -124,10 +139,10 @@ void printMac(const uint8_t *mac) {
 
 void receive(const uint8_t *mac, const uint8_t *data, int length) {
   Packet packet;
-  if (!mac || (mac[0] & 1) || length < 0) {
+  if (!association::validMac(mac) || length < 0) {
     lockQueue(); ++invalid; unlockQueue(); return;
   }
-  const DecodeResult result = decode(data, static_cast<size_t>(length), CHANNEL, NETWORK_ID, packet);
+  const DecodeResult result = decode(data, static_cast<size_t>(length), CHANNEL, NETWORK_ID, packet, PROFILE);
   if (result == DecodeResult::WRONG_NETWORK) {
     lockQueue(); ++wrongNetwork; unlockQueue(); return;
   }
@@ -158,9 +173,8 @@ bool addPeer(const uint8_t *mac) {
   return esp_now_add_peer(&peer) == ESP_OK;
 }
 void removePeer(const uint8_t *mac) { esp_now_del_peer(mac); }
-bool sendPacket(const uint8_t *mac, const Packet &packet) {
-  uint8_t wire[WIRE_SIZE]; encode(packet, wire);
-  return esp_now_send(mac, wire, sizeof(wire)) == ESP_OK;
+bool sendRadio(const uint8_t *mac, uint8_t *wire, size_t length) {
+  return esp_now_send(mac, wire, length) == ESP_OK;
 }
 #else
 void onReceive(uint8_t *mac, uint8_t *data, uint8_t length) {
@@ -171,9 +185,29 @@ bool addPeer(const uint8_t *mac) {
                           CHANNEL, nullptr, 0) == 0;
 }
 void removePeer(const uint8_t *mac) { esp_now_del_peer(const_cast<uint8_t *>(mac)); }
+bool sendRadio(const uint8_t *mac, uint8_t *wire, size_t length) {
+  return esp_now_send(const_cast<uint8_t *>(mac), wire, length) == 0;
+}
+#endif
+
 bool sendPacket(const uint8_t *mac, const Packet &packet) {
-  uint8_t wire[WIRE_SIZE]; encode(packet, wire);
-  return esp_now_send(const_cast<uint8_t *>(mac), wire, sizeof(wire)) == 0;
+  uint8_t wire[WIRE_SIZE]; encode(packet, wire, PROFILE);
+  return sendRadio(mac, wire, sizeof(wire));
+}
+
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+void serviceReading(uint32_t now) {
+  if (static_cast<int32_t>(now - nextReading) < 0) return;
+  // Give an in-flight probe priority, without buffering or replaying readings.
+  if (selected >= 0 && pending >= 0) return;
+  nextReading = now + terras_smart_pilot::READING_INTERVAL_MS;
+  ++readingSequence;
+  if (selected < 0) { ++readingsSkipped; return; }
+  const uint8_t *dest = candidates[selected].mac;
+  uint8_t wire[terras_smart_data_v1::FRAME_SIZE];
+  if (terras_smart_pilot::encodeReading(ownMac, dest, bootId, readingSequence, wire) &&
+      sendRadio(dest, wire, sizeof(wire))) ++readingsQueued;
+  else ++readingErrors;
 }
 #endif
 
@@ -328,6 +362,12 @@ void serviceCandidates(uint32_t now) {
 }
 
 void report() {
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+  Serial.print("Data seq="); Serial.print(readingSequence);
+  Serial.print(" queued="); Serial.print(readingsQueued);
+  Serial.print(" no_gateway="); Serial.print(readingsSkipped);
+  Serial.print(" send_errors="); Serial.println(readingErrors);
+#endif
   Serial.print("Selected: ");
   if (selected < 0) Serial.print("none"); else printMac(candidates[selected].mac);
   lockQueue(); uint32_t localDrops = drops, localInvalid = invalid, localWrongNetwork = wrongNetwork; unlockQueue();
@@ -361,7 +401,11 @@ void setup() {
   Serial.begin(115200);
 #endif
   delay(100);
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+  Serial.println("\nTerraSmart dynamic data v1 pilot");
+#else
   Serial.println("\nTerraSmart experimental dynamic discovery v2");
+#endif
   if (loadAssociation()) {
     Serial.print("Loaded persisted gateway preference: ");
     printMac(preferredMac);
@@ -369,8 +413,9 @@ void setup() {
   } else {
     Serial.println("No valid persisted gateway preference; discovering candidates");
   }
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
+  WiFi.disconnect(false, false);
 #if defined(ESP8266)
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   if (!wifi_set_channel(CHANNEL) || wifi_get_channel() != CHANNEL || esp_now_init() != 0 ||
@@ -384,9 +429,21 @@ void setup() {
     Serial.println("Radio/ESP-NOW initialization failed"); return;
   }
 #endif
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(ESP8266)
+  if (!wifi_get_macaddr(STATION_IF, ownMac)) { Serial.println("STA MAC read failed"); return; }
+  bootId = ESP.random();
+#else
+  if (esp_wifi_get_mac(WIFI_IF_STA, ownMac) != ESP_OK) { Serial.println("STA MAC read failed"); return; }
+  bootId = esp_random();
+#endif
+  sequence = bootId; // Correlate probe replies with this boot as well as the sender.
+  nextReading = millis();
+  Serial.print("Boot ID: "); Serial.println(bootId);
+#endif
   Serial.print("Node STA MAC: "); Serial.println(WiFi.macAddress());
   Serial.print("Network ID: 0x"); Serial.println(NETWORK_ID, HEX);
-  Serial.println("Channel 1; discovery ready (diagnostic protocol, no authentication)");
+  Serial.println("Channel 1; discovery ready (no authentication)");
   ready = true;
 }
 
@@ -395,6 +452,9 @@ void loop() {
   processEvents();
   uint32_t now = millis();
   serviceCandidates(now);
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+  serviceReading(now);
+#endif
   if (now - lastReport >= REPORT_MS) { lastReport = now; report(); }
   delay(1);
 }

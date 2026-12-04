@@ -36,9 +36,30 @@ void test_rejects_malformed_and_other_network() {
   TEST_ASSERT_TRUE(decode(wire, WIRE_SIZE, 1, packet.networkId, decoded) == DecodeResult::INVALID);
 }
 
+void test_data_pilot_wire_types_cannot_cross_discovery_profiles() {
+  const uint32_t network = TERRASMART_DISCOVERY_NETWORK_ID;
+  const uint8_t expectedTypes[] = {4, 5, 6};
+  for (uint8_t type = BEACON; type <= REPLY; ++type) {
+    const Packet packet = {type, 1, network, 0x1234};
+    uint8_t wire[WIRE_SIZE];
+    Packet decoded = {};
+    encode(packet, wire, Profile::DATA_PILOT);
+    TEST_ASSERT_EQUAL_UINT8(expectedTypes[type - BEACON], wire[3]);
+    TEST_ASSERT_TRUE(decode(wire, sizeof(wire), 1, network, decoded) == DecodeResult::INVALID);
+    TEST_ASSERT_TRUE(decode(wire, sizeof(wire), 1, network, decoded, Profile::DATA_PILOT) == DecodeResult::OK);
+    TEST_ASSERT_EQUAL_UINT8(type, decoded.type);
+    TEST_ASSERT_EQUAL_UINT32(packet.sequence, decoded.sequence);
+    TEST_ASSERT_TRUE(decode(wire, sizeof(wire), 1, network + 1, decoded, Profile::DATA_PILOT) == DecodeResult::WRONG_NETWORK);
+
+    encode(packet, wire);
+    TEST_ASSERT_TRUE(decode(wire, sizeof(wire), 1, network, decoded, Profile::DATA_PILOT) == DecodeResult::INVALID);
+  }
+}
+
 int main(int, char **) {
   UNITY_BEGIN();
   RUN_TEST(test_wire_format_and_sequence);
   RUN_TEST(test_rejects_malformed_and_other_network);
+  RUN_TEST(test_data_pilot_wire_types_cannot_cross_discovery_profiles);
   return UNITY_END();
 }
