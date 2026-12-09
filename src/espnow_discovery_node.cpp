@@ -3,8 +3,9 @@
 #include "terrasmart_discovery_packet.h"
 #include "terrasmart_discovery_association.h"
 #include "terrasmart_discovery_quality.h"
-#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(TERRASMART_DISCOVERY_DATA_PILOT) && !defined(TERRASMART_RSSI_BENCH)
 #include "terrasmart_pilot_reading.h"
+#define TERRASMART_DISCOVERY_SEND_READING
 #endif
 
 #if defined(ESP8266)
@@ -13,10 +14,20 @@
 #include <user_interface.h>
 #include <EEPROM.h>
 #elif defined(ESP32)
+#if defined(TERRASMART_RSSI_BENCH)
+#include <esp_event.h>
+#include <esp_netif.h>
+#else
 #include <WiFi.h>
+#include <Preferences.h>
+#endif
+#include <esp_idf_version.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <Preferences.h>
+#endif
+
+#if defined(TERRASMART_RSSI_BENCH) && (!defined(ESP32) || ESP_IDF_VERSION_MAJOR < 5)
+#error "The RSSI bench requires an ESP32 core with ESP-NOW receive metadata"
 #endif
 
 namespace {
@@ -28,9 +39,11 @@ constexpr uint32_t NETWORK_ID = TERRASMART_DISCOVERY_NETWORK_ID;
 constexpr Profile PROFILE = Profile::DATA_PILOT;
 constexpr size_t ASSOCIATION_OFFSET = 1024; // After both MQTT config slots.
 constexpr char ASSOCIATION_NAMESPACE[] = "ts-data-node";
+#if defined(TERRASMART_DISCOVERY_SEND_READING)
 uint8_t ownMac[6] = {};
 uint32_t bootId = 0, readingSequence = 0, nextReading = 0;
 uint32_t readingsQueued = 0, readingsSkipped = 0, readingErrors = 0;
+#endif
 #else
 constexpr Profile PROFILE = Profile::DIAGNOSTIC;
 constexpr size_t ASSOCIATION_OFFSET = 0;
@@ -46,7 +59,20 @@ constexpr uint8_t FAIL_LIMIT = 3;
 constexpr uint8_t CONFIRMATIONS = 3;
 constexpr uint8_t PREFERRED_PROBE_LIMIT = 3;
 
-struct Event { uint8_t mac[6]; Packet packet; };
+#if defined(TERRASMART_RSSI_BENCH)
+constexpr uint8_t RSSI_WINDOW = 9;
+constexpr uint8_t RSSI_MIN_SAMPLES = 6;
+constexpr int16_t RSSI_SWITCH_MARGIN_DB = 6;
+constexpr uint32_t RSSI_HOLD_MS = 10000;
+#endif
+struct Event {
+  uint8_t mac[6];
+  Packet packet;
+#if defined(TERRASMART_RSSI_BENCH)
+  int8_t rssi;
+  bool hasRssi;
+#endif
+};
 struct Candidate {
   bool used;
   uint8_t mac[6];
@@ -61,6 +87,10 @@ struct Candidate {
   uint16_t qualityScore;
   uint8_t qualitySamples;
   uint8_t betterSamples;
+#if defined(TERRASMART_RSSI_BENCH)
+  int8_t rssi[RSSI_WINDOW];
+  uint8_t rssiCount, rssiNext;
+#endif
 };
 
 Event queue[QUEUE_SIZE];
@@ -86,10 +116,11 @@ uint32_t tableFull = 0;
 bool ready = false;
 bool preferredValid = false;
 uint8_t preferredMac[6] = {};
-#if defined(ESP32)
+#if defined(ESP32) && !defined(TERRASMART_RSSI_BENCH)
 Preferences associationPreferences;
 #endif
 
+#if !defined(TERRASMART_RSSI_BENCH)
 bool loadAssociation() {
   uint8_t bytes[association::WIRE_SIZE] = {};
 #if defined(ESP8266)
@@ -133,6 +164,7 @@ bool saveAssociation(const uint8_t *mac) {
   preferredValid = true;
   return true;
 }
+#endif
 
 void printMac(const uint8_t *mac) {
   for (uint8_t i = 0; i < 6; ++i) {
@@ -142,33 +174,52 @@ void printMac(const uint8_t *mac) {
   }
 }
 
-void receive(const uint8_t *mac, const uint8_t *data, int length) {
+void receive(const uint8_t *mac, const uint8_t *data, int length
+#if defined(TERRASMART_RSSI_BENCH)
+             , const wifi_pkt_rx_ctrl_t *rx
+#endif
+) {
   Packet packet;
   if (!association::validMac(mac) || length < 0) {
-    lockQueue(); ++invalid; unlockQueue(); return;
+    lockQueue(); invalid += 1; unlockQueue(); return;
   }
   const DecodeResult result = decode(data, static_cast<size_t>(length), CHANNEL, NETWORK_ID, packet, PROFILE);
   if (result == DecodeResult::WRONG_NETWORK) {
-    lockQueue(); ++wrongNetwork; unlockQueue(); return;
+    lockQueue(); wrongNetwork += 1; unlockQueue(); return;
   }
   if (result != DecodeResult::OK || (packet.type != BEACON && packet.type != REPLY)) {
-    lockQueue(); ++invalid; unlockQueue(); return;
+    lockQueue(); invalid += 1; unlockQueue(); return;
   }
   lockQueue();
   const uint8_t next = (head + 1) % QUEUE_SIZE;
-  if (next == tail) ++drops;
+  if (next == tail) drops += 1;
   else {
     memcpy(queue[head].mac, mac, 6);
     queue[head].packet = packet;
+#if defined(TERRASMART_RSSI_BENCH)
+    queue[head].hasRssi = rx != nullptr;
+    queue[head].rssi = rx ? rx->rssi : 0;
+#endif
     head = next;
   }
   unlockQueue();
 }
 
 #if defined(ESP32)
+#if ESP_IDF_VERSION_MAJOR >= 5
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int length) {
+  if (!info) return;
+  receive(info->src_addr, data, length
+#if defined(TERRASMART_RSSI_BENCH)
+          , info->rx_ctrl
+#endif
+  );
+}
+#else
 void onReceive(const uint8_t *mac, const uint8_t *data, int length) {
   receive(mac, data, length);
 }
+#endif
 bool addPeer(const uint8_t *mac) {
   if (esp_now_is_peer_exist(mac)) return true;
   esp_now_peer_info_t peer = {};
@@ -200,7 +251,7 @@ bool sendPacket(const uint8_t *mac, const Packet &packet) {
   return sendRadio(mac, wire, sizeof(wire));
 }
 
-#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(TERRASMART_DISCOVERY_SEND_READING)
 void serviceReading(uint32_t now) {
   if (static_cast<int32_t>(now - nextReading) < 0) return;
   // Give an in-flight probe priority, without buffering or replaying readings.
@@ -226,12 +277,31 @@ void setSelected(int8_t index) {
   else {
     printMac(candidates[index].mac);
     Serial.println(" confirmed");
+#if !defined(TERRASMART_RSSI_BENCH)
     if (!saveAssociation(candidates[index].mac))
       Serial.println("Association persistence failed");
     else
       Serial.println("Confirmed association saved");
+#endif
   }
 }
+
+#if defined(TERRASMART_RSSI_BENCH)
+// Twice the median in dBm: preserve half-dB values without floating point.
+int16_t rssiMedianX2(const Candidate &c) {
+  int8_t sorted[RSSI_WINDOW];
+  for (uint8_t i = 0; i < c.rssiCount; ++i) {
+    const int8_t sample = c.rssi[i];
+    uint8_t j = i;
+    while (j > 0 && sorted[j - 1] > sample) {
+      sorted[j] = sorted[j - 1];
+      --j;
+    }
+    sorted[j] = sample;
+  }
+  return sorted[(c.rssiCount - 1) / 2] + sorted[c.rssiCount / 2];
+}
+#endif
 
 void considerQualitySwitch(int8_t replied, uint32_t now) {
   if (selected < 0) return;
@@ -239,14 +309,27 @@ void considerQualitySwitch(int8_t replied, uint32_t now) {
   for (uint8_t i = 0; i < MAX_CANDIDATES; ++i) {
     Candidate &c = candidates[i];
     if (i == selected || !c.used) continue;
-    const bool eligible = c.successes >= CONFIRMATIONS && now - c.lastBeacon < EXPIRY_MS &&
-        now - active.lastBeacon < EXPIRY_MS &&
+    const bool healthy = c.successes >= CONFIRMATIONS && now - c.lastBeacon < EXPIRY_MS &&
+        now - active.lastBeacon < EXPIRY_MS;
+#if defined(TERRASMART_RSSI_BENCH)
+    const bool eligible = healthy && now - selectedAt >= RSSI_HOLD_MS &&
+        c.rssiCount >= RSSI_MIN_SAMPLES && active.rssiCount >= RSSI_MIN_SAMPLES &&
+        rssiMedianX2(c) - rssiMedianX2(active) >= 2 * RSSI_SWITCH_MARGIN_DB;
+#else
+    const bool eligible = healthy &&
         quality::eligible(now, selectedAt, c.qualityScore, c.qualitySamples,
                           active.qualityScore, active.qualitySamples);
+#endif
     if (!quality::observeAdvantage(c.betterSamples, eligible, i == replied)) continue;
+#if defined(TERRASMART_RSSI_BENCH)
+    Serial.print("RSSI switch: "); printMac(c.mac);
+    Serial.print(" rssi_median_dbm="); Serial.print(rssiMedianX2(c) / 2.0, 1);
+    Serial.print(" previous_dbm="); Serial.println(rssiMedianX2(active) / 2.0, 1);
+#else
     Serial.print("Quality switch: "); printMac(c.mac);
     Serial.print(" score="); Serial.print(c.qualityScore);
     Serial.print(" selected_score="); Serial.println(active.qualityScore);
+#endif
     setSelected(i);
     break;
   }
@@ -297,6 +380,13 @@ void processEvents() {
       Candidate &c = candidates[index];
       c.latency = millis() - pendingAt;
       ++c.replies;
+#if defined(TERRASMART_RSSI_BENCH)
+      if (event.hasRssi) {
+        c.rssi[c.rssiNext] = event.rssi;
+        c.rssiNext = (c.rssiNext + 1) % RSSI_WINDOW;
+        if (c.rssiCount < RSSI_WINDOW) ++c.rssiCount;
+      }
+#endif
       uint32_t scoredLatency = c.latency;
 #if defined(TERRASMART_QUALITY_BENCH_SIM)
       // Score-only impairment: preserve the real packets and failover timers.
@@ -325,6 +415,9 @@ void serviceCandidates(uint32_t now) {
     Candidate &c = candidates[pending];
     ++c.timeouts;
     c.qualityScore = quality::onTimeout(c.qualityScore, c.qualitySamples);
+#if defined(TERRASMART_RSSI_BENCH)
+    c.rssiCount = c.rssiNext = 0;
+#endif
     c.betterSamples = 0;
     c.successes = 0;
     if (c.failures < FAIL_LIMIT) ++c.failures;
@@ -409,7 +502,7 @@ void serviceCandidates(uint32_t now) {
 }
 
 void report() {
-#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(TERRASMART_DISCOVERY_SEND_READING)
   Serial.print("Data seq="); Serial.print(readingSequence);
   Serial.print(" queued="); Serial.print(readingsQueued);
   Serial.print(" no_gateway="); Serial.print(readingsSkipped);
@@ -424,9 +517,11 @@ void report() {
   Serial.print(" unmatched="); Serial.print(unmatched);
   Serial.print(" table_full="); Serial.print(tableFull);
   Serial.print(" peer/send errors="); Serial.println(peerErrors);
+#if !defined(TERRASMART_RSSI_BENCH)
   Serial.print("Persisted gateway preference: ");
   if (preferredValid) { printMac(preferredMac); Serial.println(); }
   else Serial.println("none");
+#endif
   for (const Candidate &c : candidates) {
     if (!c.used) continue;
     Serial.print("  MAC="); printMac(c.mac);
@@ -438,7 +533,14 @@ void report() {
     Serial.print(" failures="); Serial.print(c.failures);
     Serial.print(" latency_ms="); Serial.print(c.latency);
     Serial.print(" quality="); Serial.print(c.qualityScore);
-    Serial.print(" quality_samples="); Serial.println(c.qualitySamples);
+    Serial.print(" quality_samples="); Serial.print(c.qualitySamples);
+#if defined(TERRASMART_RSSI_BENCH)
+    Serial.print(" rssi_median_dbm=");
+    if (c.rssiCount) Serial.print(rssiMedianX2(c) / 2.0, 1);
+    else Serial.print("n/a");
+    Serial.print(" rssi_samples="); Serial.print(c.rssiCount);
+#endif
+    Serial.println();
   }
 }
 } // namespace
@@ -450,11 +552,14 @@ void setup() {
   Serial.begin(115200);
 #endif
   delay(100);
-#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(TERRASMART_RSSI_BENCH)
+  Serial.println("\nTerraSmart data v1 RSSI selection bench (probes only)");
+#elif defined(TERRASMART_DISCOVERY_DATA_PILOT)
   Serial.println("\nTerraSmart dynamic data v1 pilot");
 #else
   Serial.println("\nTerraSmart experimental dynamic discovery v2");
 #endif
+#if !defined(TERRASMART_RSSI_BENCH)
   if (loadAssociation()) {
     Serial.print("Loaded persisted gateway preference: ");
     printMac(preferredMac);
@@ -462,9 +567,22 @@ void setup() {
   } else {
     Serial.println("No valid persisted gateway preference; discovering candidates");
   }
+#else
+  sequence = esp_random();
+#endif
+#if defined(TERRASMART_RSSI_BENCH)
+  wifi_init_config_t wifiConfig = WIFI_INIT_CONFIG_DEFAULT();
+  wifiConfig.nvs_enable = 0;
+  if (esp_netif_init() != ESP_OK || esp_event_loop_create_default() != ESP_OK ||
+      esp_wifi_init(&wifiConfig) != ESP_OK || esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK ||
+      esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
+    Serial.println("Wi-Fi initialization failed"); return;
+  }
+#else
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(false, false);
+#endif
 #if defined(ESP8266)
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   if (!wifi_set_channel(CHANNEL) || wifi_get_channel() != CHANNEL || esp_now_init() != 0 ||
@@ -478,7 +596,7 @@ void setup() {
     Serial.println("Radio/ESP-NOW initialization failed"); return;
   }
 #endif
-#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(TERRASMART_DISCOVERY_SEND_READING)
 #if defined(ESP8266)
   if (!wifi_get_macaddr(STATION_IF, ownMac)) { Serial.println("STA MAC read failed"); return; }
   bootId = ESP.random();
@@ -490,7 +608,13 @@ void setup() {
   nextReading = millis();
   Serial.print("Boot ID: "); Serial.println(bootId);
 #endif
+#if defined(TERRASMART_RSSI_BENCH)
+  uint8_t mac[6];
+  if (esp_wifi_get_mac(WIFI_IF_STA, mac) != ESP_OK) { Serial.println("STA MAC read failed"); return; }
+  Serial.print("Node STA MAC: "); printMac(mac); Serial.println();
+#else
   Serial.print("Node STA MAC: "); Serial.println(WiFi.macAddress());
+#endif
   Serial.print("Network ID: 0x"); Serial.println(NETWORK_ID, HEX);
   Serial.println("Channel 1; discovery ready (no authentication)");
   ready = true;
@@ -501,7 +625,7 @@ void loop() {
   processEvents();
   uint32_t now = millis();
   serviceCandidates(now);
-#if defined(TERRASMART_DISCOVERY_DATA_PILOT)
+#if defined(TERRASMART_DISCOVERY_SEND_READING)
   serviceReading(now);
 #endif
   if (now - lastReport >= REPORT_MS) { lastReport = now; report(); }

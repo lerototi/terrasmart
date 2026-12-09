@@ -1162,6 +1162,60 @@ subir um firmware experimental em todos os dispositivos ao mesmo tempo.
 
 ### Firmware de diagnóstico ESP-NOW/RSSI
 
+#### Medição no nó ESP32 com gateways Data v1
+
+O ambiente `esp32dev_data_v1_rssi_bench` usa Arduino-ESP32 3.2.1 (ESP-IDF
+5.4) somente para este ensaio. Reutiliza a descoberta Data v1 para sondar os
+rádios no canal 1 e copia `rx_ctrl->rssi` no callback ESP-NOW. Na serial a
+115200 baud, `rssi_median_dbm` é a mediana das últimas até nove respostas
+válidas por MAC (`rssi_samples`). Compare também `replies` e `timeouts`.
+Neste ambiente de bancada, o nó pode trocar para um rádio confirmado com
+mediana pelo menos 6 dB melhor. São necessárias seis amostras por rádio,
+três respostas consecutivas do candidato mantendo a vantagem e dez segundos
+na rota atual. Um timeout limpa a janela de RSSI do respectivo rádio. O
+failover por perda de enlace continua imediato após a detecção, sem esperar
+a margem de RSSI. O nó não envia telemetria sintética nem grava associação.
+Os outros ambientes mantêm a seleção por qualidade das sondagens.
+
+```bash
+pio run -c platformio-tests.ini -e esp32dev_data_v1_rssi_bench
+pio run -c platformio-tests.ini -e esp32dev_data_v1_rssi_bench -t upload --upload-port /dev/ttyUSB0
+pio device monitor --port /dev/ttyUSB0 --baud 115200
+```
+
+Confirme a porta do nó antes do upload. Com dois rádios usando o firmware de
+gateway Data v1, aguarde `rssi_samples=9` para ambos. Inverta as posições ou
+atenue um dos rádios e aguarde renovar as nove respostas por MAC antes de
+comparar novamente. O gateway FDRS de produção sem anúncios Data v1 não é
+descoberto por este ensaio.
+
+**Compilação:** passaram o ambiente RSSI e os ambientes de nó dinâmico
+Data v1 para ESP32 e ESP8266. **Bancada 09/12/2026:** upload verificado e
+inicialização confirmada no ESP32 `B4:BF:E9:33:F4:98` no canal 1. Com A
+alimentado pela fonte, o nó registrou −50 dBm e 20/20 respostas. Após
+desconectar a UART do rádio B, a flash de 4 MB voltou a ser detectada e a
+gravação de `esp32dev_data_uart_fast_bench_b` passou com hash verificado.
+Com ambos ligados, uma janela cheia de nove respostas por rádio mostrou
+A (`D4:E9:F4:02:E5:EC`) a −50 dBm e B (`38:3E:51:D4:0E:80`) a −23 dBm,
+ambos com 10/10 respostas e `quality=940`. O nó continuou selecionando A
+porque o diagnóstico não usa RSSI para decidir a rota. A última leitura
+mostrou A a −49 dBm (13/13) e B a −23 dBm (12/12). A comparação após
+alterar a posição dos rádios ainda está pendente.
+
+**Bancada da seleção por RSSI:** com os dois rádios ligados, o nó confirmou A
+primeiro e depois registrou `RSSI switch` para B (−20 dBm contra −48 dBm),
+sem timeouts. Para testar recuperação, desligue somente o rádio B e aguarde
+o nó selecionar A; religue B e confirme uma nova linha `RSSI switch` para B.
+
+**Ciclo de failover e retorno confirmado (09/12/2026):** em uma captura
+serial contínua, B expirou às 01:13:43 e o nó confirmou A no mesmo segundo.
+Após religar B, o nó o redescobriu às 01:14:40 e voltou para ele às 01:14:54
+(14 s após a redescoberta), por RSSI de −22,5 dBm contra −50 dBm no A. Não
+houve reboot do nó entre as duas trocas. O ensaio valida a seleção por
+sondagens ESP-NOW; este ambiente não envia telemetria de sensores.
+
+#### Diagnóstico inicial de recepção
+
 Para a investigação da Fase 1, o repositório oferece firmwares isolados que não
 alteram nem substituem os firmwares FDRS de produção:
 
